@@ -39,7 +39,7 @@ Rules:
 
 1. **Never type a branch name by hand.** Copy it from Linear (issue → *Copy git branch name*, `Ctrl/Cmd + Shift + .`). An agent reads it from the issue's `gitBranchName` field through the Linear MCP.
 2. One branch per issue. Don't reuse a branch for a second issue.
-3. Always branch from the latest `origin/main`.
+3. Always branch from the latest `origin/main`, in a new worktree (section 7).
 4. Delete the branch after it's merged. GitHub's *Automatically delete head branches* setting is planned in ABI-13.
 
 ## 3. Commits and pull request titles
@@ -78,16 +78,51 @@ We follow [Conventional Commits 1.0](https://www.conventionalcommits.org/en/v1.0
 ## 5. Keeping a branch up to date
 
 - **Rebase onto `main`. Don't merge `main` into your branch.** This keeps the history linear and makes the squash diff exactly the change under review.
-
-  ```bash
-  git fetch origin
-  git rebase origin/main
-  # resolve any conflicts, then
-  git push --force-with-lease
-  ```
-
-- `--force-with-lease` is allowed **only on your own feature branch**. It refuses to overwrite commits you haven't seen.
+- A rebase rewrites the branch's commits, so updating the PR needs a force-push. **Plain `--force` is never allowed.** Use the lease procedure below.
 - **Never rewrite `main`:** no force-push, no `reset`, no amending published commits. To undo a merged change, open a `revert` PR.
+
+### What `--force-with-lease` does and doesn't protect
+
+A bare `git push --force-with-lease` overwrites the remote branch only if it still points where your **remote-tracking ref** (`origin/<branch>`) says it does. That makes it safer than `--force`, but weaker than it looks:
+
+- **A fetch silently renews the lease.** The check compares against `origin/<branch>`, not against commits you've actually looked at or integrated. If anything fetches after someone else pushes (you, an agent, or an IDE with background auto-fetch), `origin/<branch>` moves to their commit, the lease passes, and the push **deletes their work**.
+- **It doesn't check that you integrated the remote commits.** The lease says "the remote is where I last saw it", not "my branch contains what's on the remote".
+- **On a shared branch it isn't enough.** If two people or agents push to the same feature branch, any rebase and force-push can drop the other's commits, even with a lease.
+
+### Safe procedure (run in the issue's worktree)
+
+```bash
+git fetch origin
+
+# 1. The remote branch must contain nothing you don't have.
+#    If this prints commits, stop: integrate them first (git rebase @{u}), then start again.
+git log --oneline HEAD..@{u}
+
+# 2. Pin the lease to the exact remote commit you just checked, before rewriting anything.
+lease=$(git rev-parse @{u})
+
+# 3. Rebase onto main and resolve any conflicts.
+git rebase origin/main
+
+# 4. Push with an explicit lease, plus --force-if-includes (Git 2.30+). That flag also
+#    refuses the push if the remote tip was never part of your local branch's history.
+git push --force-with-lease="$(git branch --show-current):$lease" --force-if-includes
+```
+
+If the push is rejected, **don't retry with `--force`**. Someone pushed after your check: fetch, look at what they pushed, and start again at step 1.
+
+Set this once per machine so every lease push also checks inclusion:
+
+```bash
+git config --global push.useForceIfIncludes true
+```
+
+### Rules for force-pushing
+
+1. Force-push (with the procedure above) **only to a feature branch you own**: one branch, one owner, one worktree (section 7).
+2. **Don't rebase or force-push a branch someone else has pushed to.** Agree on a hand-off first: they stop pushing, you integrate their commits (step 1), rebase, push, then tell them. Afterwards they must run `git fetch && git reset --hard @{u}` (after checking they have nothing unpushed) before continuing.
+3. Never use a bare `--force-with-lease`. Background auto-fetch (in editors, Git GUIs or agent tooling) is exactly what makes a bare lease unsafe. The explicit lease plus `--force-if-includes` stays safe even when auto-fetch is on.
+4. The M2 ruleset (ABI-13) blocks force-pushes to `main` completely. Feature branches stay force-pushable for their owner.
 
 ## 6. Linking work to Linear and monday
 
@@ -97,25 +132,30 @@ Linear is the **source of truth** for requirements and status. monday is a **par
 
 ```
 Closes ABI-<n>
-Monday Item ID: <monday item ID>
+Monday Item ID: <numeric monday item ID>
 ```
 
 | Line | Purpose |
 |---|---|
 | `Closes ABI-<n>` | Linear "magic word". It links the PR and moves the issue to **Done** when the PR merges. Use `Refs ABI-<n>` when the PR is only part of the issue. |
-| `Monday Item ID: <id>` | Lets monday's GitHub integration find the matching task. Without it, monday's automations don't fire. |
+| `Monday Item ID: <id>` | Lets monday's GitHub integration find the matching task. Without it, monday's automations don't fire. **Use the numeric item ID** (e.g. `13825762990`), not the *monday ID* display key (e.g. `TABI-012`). |
 
-To find the monday item ID, look up the **Linear ID** column (e.g. `ABI-2`) on the monday **Tasks** board, or ask an agent to look it up through the monday MCP. **ABI-2's own PR is the test of which format monday recognizes:** the numeric item ID (e.g. `13825762990`) or the *monday ID* display key (e.g. `TABI-012`). The result is recorded in ABI-4, which also adds both lines to the PR template.
+To find the numeric item ID, look up the **Linear ID** column (e.g. `ABI-2`) on the monday **Tasks** board and copy the item's ID (it's also the number at the end of the item's URL), or ask an agent to look it up through the monday MCP. ABI-4 adds both lines to the PR template.
+
+**Verified on PR #1 (ABI-2, 2026-12-20):** with `Monday Item ID: 13825762990` in the description, opening the PR linked it to the monday task (the *GitHub PR* column filled in) and moved the task to **In Review** automatically. Linear linked the PR to ABI-2 and moved the issue to **In Review** automatically at the same time. The *monday ID* display key (`TABI-nnn`) was not tested, so don't use it.
 
 ### How the links and status changes happen automatically
 
-| Event | Linear | monday Tasks board |
-|---|---|---|
-| Start work | Move to **In Progress** by hand, until ABI-5 automates this from branch creation | Set **In Progress** by hand |
-| Branch pushed whose name contains `abi-<n>` | Branch linked to the issue | — |
-| PR opened, reopened or marked ready for review | PR linked (title, branch or description contains `ABI-<n>`); status set by the ABI-5 automation (**In Review**) | Status → **In Review**, PR link added to the *GitHub PR* column (needs the Monday Item ID line) |
-| PR merged | **Done** (because of `Closes ABI-<n>`) | Status → **Done** |
-| PR closed without merging | No change | No change |
+| Event | Linear | monday Tasks board | Verified? |
+|---|---|---|---|
+| Start work | Move to **In Progress** by hand, until ABI-5 automates this from branch creation | Set **In Progress** by hand | Manual step |
+| Branch pushed whose name contains `abi-<n>` | Branch linked to the issue | — | Not yet |
+| PR opened | PR linked (title, branch or description contains `ABI-<n>`); status → **In Review** | Status → **In Review**, PR link added to the *GitHub PR* column (needs the Monday Item ID line) | **Yes**, both tools, on PR #1 |
+| PR reopened, or marked ready for review | Status → **In Review** | Status → **In Review** | Not yet |
+| PR merged | **Done** (because of `Closes ABI-<n>`) | Status → **Done** | **Not yet**: to be confirmed when PR #1 merges |
+| PR closed without merging | No change | No change | Not yet |
+
+Until the merge transition has been seen working, check both tickets after a merge. If either isn't **Done**, fix the integration instead of moving the ticket by hand, and record the result here.
 
 Rules:
 
@@ -170,7 +210,7 @@ Claude Code can create and clean up its own worktrees. Agents must still use the
    - From M2, each worktree gets its own Docker Compose project name and ports, e.g. `COMPOSE_PROJECT_NAME=abi-3`.
    - Integration tests use throwaway Testcontainers databases, so test runs never share a database.
 5. **Shared generated files are resolved by rebasing, never by hand-merging.** For Alembic migrations or the generated OpenAPI client, rebase onto `main` and regenerate. CI (M2) rejects multiple migration heads and stale clients.
-6. **The main checkout stays on `main`.** Use it to pull and review, not to develop.
+6. **The main checkout stays on `main`.** Use it only to pull `main` (`git pull --ff-only`), review, and create or remove worktrees. Never switch it to a feature branch and never commit in it. Every issue, even a one-line docs change, gets its own worktree.
 
 ## 8. Releases and tags
 
@@ -184,7 +224,7 @@ Claude Code can create and clean up its own worktrees. Agents must still use the
 A hotfix is an ordinary change with higher priority. It follows **the same rules**:
 
 1. Create (or reuse) a Linear issue with **Urgent** priority. No issue, no branch.
-2. Branch from the latest `origin/main` using Linear's branch name.
+2. Branch from the latest `origin/main` in a new worktree, using Linear's branch name.
 3. PR title `fix(<scope>): <summary> (ABI-<n>)`, plus the same description lines, CI and review.
 4. Squash-merge, then release with a PATCH tag (from M5).
 
@@ -202,7 +242,7 @@ ABI numbers other than ABI-2 in these examples are illustrative.
 | Branch | `abiegrun/abi-42-add-patient-directory-search` |
 | Branch commits | `feat(patients): add search query to repository`, `test(patients): cover search filters and tenant isolation` |
 | PR title | `feat(patients): add directory search (ABI-42)` |
-| PR description | `Closes ABI-42` and `Monday Item ID: <id>` |
+| PR description | `Closes ABI-42` and `Monday Item ID: <numeric item ID>` |
 | Squash commit on `main` | `feat(patients): add directory search (ABI-42)` |
 
 ### Example B: fix
@@ -213,7 +253,7 @@ ABI numbers other than ABI-2 in these examples are illustrative.
 | Branch | `abiegrun/abi-57-appointment-list-shows-cancelled-visits` |
 | Branch commits | `fix(scheduling): exclude cancelled appointments from list`, `test(scheduling): add regression test for cancelled filter` |
 | PR title | `fix(scheduling): exclude cancelled appointments from list (ABI-57)` |
-| PR description | `Closes ABI-57` and `Monday Item ID: <id>` |
+| PR description | `Closes ABI-57` and `Monday Item ID: <numeric item ID>` |
 
 ### Example C: docs (this document's own PR)
 
@@ -238,19 +278,31 @@ ABI numbers other than ABI-2 in these examples are illustrative.
 
 ## 12. Quick reference
 
+All issue work happens in a dedicated worktree (section 7). The main checkout only runs steps 1, 2 and 5; everything else runs inside the worktree.
+
 ```bash
-# start an issue (main checkout)
+# 1. refresh main (main checkout, which stays on main)
+git pull --ff-only                    # the main checkout is always on main
+
+# 2. start an issue in its own worktree (run from the main checkout)
 git fetch origin
-git switch -c <linear-branch-name> origin/main
-
-# ...or in a parallel worktree
 git worktree add -b <linear-branch-name> ../ehr-sandbox.worktrees/abi-<n> origin/main
+cd ../ehr-sandbox.worktrees/abi-<n>
 
-# stay current
-git fetch origin && git rebase origin/main && git push --force-with-lease
-
-# publish and open the PR
+# 3. publish and open the PR (from the worktree)
 git push -u origin HEAD
 # PR title:       <type>(<scope>): <summary> (ABI-<n>)
-# PR description: Closes ABI-<n> / Monday Item ID: <id>
+# PR description: Closes ABI-<n> / Monday Item ID: <numeric monday item ID>
+
+# 4. stay current (from the worktree; full procedure in section 5)
+git fetch origin
+git log --oneline HEAD..@{u}          # must print nothing
+lease=$(git rev-parse @{u})
+git rebase origin/main
+git push --force-with-lease="$(git branch --show-current):$lease" --force-if-includes
+
+# 5. clean up after the PR merges (from the main checkout)
+git worktree remove ../ehr-sandbox.worktrees/abi-<n>
+git branch -D <linear-branch-name>
+git worktree prune
 ```
